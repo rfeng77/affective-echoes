@@ -709,11 +709,17 @@
     const meta = { kind: "reply", strategy_used: S.strategy, affect_at_generation: snapshot };
     if (S.engine === "llm" && S.serverOk && S.serverInfo && S.serverInfo.llm) {
       try {
+        const controller = new AbortController();
+        const requestTimeout = setTimeout(() => controller.abort(), C.llm.replyTimeoutMs || 45000);
         const msgs = trimHistory(S.history.slice(-C.llm.historyTurns * 2));
-        const r = await fetch("/api/chat", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ system, messages: msgs, max_tokens: C.llm.maxTokens, temperature: C.llm.temperature }),
-        });
+        let r;
+        try {
+          r = await fetch("/api/chat", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ system, messages: msgs, max_tokens: C.llm.maxTokens, temperature: C.llm.temperature }),
+            signal: controller.signal,
+          });
+        } finally { clearTimeout(requestTimeout); }
         const d = await r.json();
         if (!r.ok || !d.text) throw new Error(d.error || "empty reply");
         const text = topicRound >= minRounds ? closeTopicReply(d.text.trim(), strat.closingFallback) : d.text.trim();
@@ -971,6 +977,11 @@
     const t = speechBuffer.trim(); speechBuffer = ""; utterBuf = ""; interimBuf = "";
     $("liveTranscript").textContent = ""; $("micBtn").classList.remove("hearing"); S.voiceActiveUntil = 0;
     if (t) handleUser(t, "voice");
+    else if (!localListening && !S.ended && curPhase()?.kind === "chat" && participantSpeechSamples >= MIN_EMOTION_FEEDBACK_SAMPLES) {
+      log("answer_transcription_retry", { reason: "no_transcript_after_emotion_windows", spoken_ms: Math.round(participantSpeechSamples / 16) });
+      toast("I couldn't transcribe that answer. Please try speaking once more.");
+      setListening(true);
+    }
   }
   function finishLocalAnswer() {
     const feedbackEligible = participantSpeechSamples >= MIN_EMOTION_FEEDBACK_SAMPLES;
@@ -982,6 +993,9 @@
       return false;
     }
     setListening(false);
+    if (submitBusy || sampleCount >= 16000 || inflightEmotionWindows > 0) {
+      $("voiceOnlyHint").textContent = "Processing your answer locally. Alex will reply when transcription is ready.";
+    }
     if (!submitBusy && sampleCount >= 16000) sendEmotionWindow(true);
     else if (!submitBusy && inflightEmotionWindows === 0) {
       if (speechBuffer.trim()) commitLocalSpeech();
@@ -1076,6 +1090,7 @@
     if (S.activeProbe) s = "Paused";
     else if (S.botSpeaking) s = "Speaking";
     else if (userActive()) s = "Listening…";
+    else if (submitBusy || inflightEmotionWindows > 0) s = "Transcribing…";
     else if (S.busy) s = "Thinking…";
     if (s !== lastStatus) {
       $("botStatus").textContent = s;
@@ -1455,9 +1470,34 @@
     sampleCount-=take;const startMs=sampleQueueStartMs??(performance.now()-take/16),endMs=startMs+take/16;sampleQueueStartMs=sampleCount?endMs:null;
     const fromAnswer=windowParticipantAnswer,frames=emotionFrames.filter(f=>f.client_ms>=startMs-100&&f.client_ms<=endMs+100).slice(-8);
     if(!sampleCount)windowParticipantAnswer=false;
-    try{const r=await fetch("/api/emotion/window",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_token:emotionToken,audio:floatBase64(samples),client_start_ms:startMs,client_end_ms:endMs,frames})});const ack=await r.json();if(!r.ok)throw new Error(ack.error||`HTTP ${r.status}`);
-      const until=Date.now()+25000;while(Date.now()<until&&emotionToken){await sleep(350);const sr=await fetch("/api/emotion/state",{headers:{"x-session-token":emotionToken}});const sd=await sr.json(),f=sd.fusion;if(f&&Math.abs((f.client_end_ms||0)-endMs)<100){const feedbackEligible=fromAnswer&&participantSpeechSamples>=MIN_EMOTION_FEEDBACK_SAMPLES;const shown=feedbackEligible?f:{...f,label:"uncertain",candidate:"uncertain",feedback_label:"uncertain",emotion_terms:[],scores:{},channel_scores:{},status:"insufficient_signal",demo_status:"answer_too_short"};applyEmotionResult(shown,fromAnswer,feedbackEligible);break;}}
-    }catch(e){log("emotion_window_error",{error:String(e.message||e)});}finally{
+    try {
+      const r = await fetch("/api/emotion/window", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_token: emotionToken, audio: floatBase64(samples), client_start_ms: startMs, client_end_ms: endMs, frames }),
+      });
+      const ack = await r.json();
+      if (!r.ok) throw new Error(ack.error || `HTTP ${r.status}`);
+      // Light-MER runs locally and can take longer on a busy laptop. Keep
+      // waiting long enough for its transcript, rather than silently dropping
+      // an answer when the old 25-second polling window expires.
+      const waitMs = 45000, until = Date.now() + waitMs;
+      let received = false;
+      while (Date.now() < until && emotionToken) {
+        await sleep(350);
+        const sr = await fetch("/api/emotion/state", { headers: { "x-session-token": emotionToken } });
+        const sd = await sr.json(), f = sd.fusion;
+        if (f && Math.abs((f.client_end_ms || 0) - endMs) < 100) {
+          const feedbackEligible = fromAnswer && participantSpeechSamples >= MIN_EMOTION_FEEDBACK_SAMPLES;
+          const shown = feedbackEligible ? f : { ...f, label: "uncertain", candidate: "uncertain", feedback_label: "uncertain", emotion_terms: [], scores: {}, channel_scores: {}, status: "insufficient_signal", demo_status: "answer_too_short" };
+          applyEmotionResult(shown, fromAnswer, feedbackEligible);
+          received = true;
+          break;
+        }
+      }
+      if (!received && emotionToken) {
+        log("emotion_window_timeout", { window_start_ms: startMs, window_end_ms: endMs, wait_ms: waitMs, transcript_available: !!speechBuffer.trim() });
+      }
+    } catch (e) { log("emotion_window_error", { error: String(e.message || e) }); } finally {
       submitBusy=false;inflightEmotionWindows--;
       if(sampleCount>=80000||(!localListening&&sampleCount>=16000))sendEmotionWindow(!localListening);
       else if(!localListening&&inflightEmotionWindows===0)commitLocalSpeech();
